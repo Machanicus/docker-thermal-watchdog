@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# thermal-watchdog.sh — local thermal protection for Linux / TrueNAS SCALE Docker servers
-# Checks CPU, HDD (SATA & SAS), and NVMe temperatures. Run every 5 minutes from cron.
-# Usage: thermal-watchdog.sh [--dry-run]
-#   --dry-run  read sensors and print the result; do not stop containers or power off
+# thermal-watchdog.sh — 24/7 local thermal protection for Linux / TrueNAS SCALE Docker servers
+# Checks CPU, HDD (SATA & SAS), and NVMe temperatures every 5 minutes via cron.
 # Requires: bash, smartmontools (smartctl); optional: lm-sensors (sensors), docker
 
 set -u
@@ -29,18 +27,66 @@ STOPPED_LIST="/tmp/thermal-watchdog-stopped"
 LOCK_FILE="/tmp/thermal-watchdog.lock"
 DRY_RUN="${1:-}"
 
+# Alerts. Healthy OK / DRY-RUN lines stay silent. Webhook is optional.
+ALERT_STDERR="${ALERT_STDERR:-true}"
+WEBHOOK_URL="${WEBHOOK_URL:-}"
+
 # Prevent overlapping cron runs if docker stop takes a while
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$LOCK_FILE"
   flock -n 9 || exit 0
 fi
 
-log() {
-  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
-  echo "$(date '+%Y-%m-%d %H:%M:%S %Z') $*" >> "$LOG_FILE"
-  if [ "$DRY_RUN" = "--dry-run" ]; then
-    echo "$*"
+json_escape() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\t'/\\t}
+  printf '%s' "$s"
+}
+
+notify_alert() {
+  local line="$1"
+  local host script msg payload
+  if [ "$ALERT_STDERR" = "true" ]; then
+    echo "$line" >&2
   fi
+  [ -n "$WEBHOOK_URL" ] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  host=$(hostname 2>/dev/null || printf '%s' "unknown")
+  script=$(basename "$0")
+  msg="[${host}] ${script}: ${line}"
+  case "$WEBHOOK_URL" in
+    *discord.com/api/webhooks/*|*discordapp.com/api/webhooks/*)
+      payload=$(printf '{"content":"%s"}' "$(json_escape "$msg")")
+      curl -fsS --max-time 10 -H 'Content-Type: application/json' -d "$payload" "$WEBHOOK_URL" >/dev/null 2>&1 || true
+      ;;
+    *hooks.slack.com/*)
+      payload=$(printf '{"text":"%s"}' "$(json_escape "$msg")")
+      curl -fsS --max-time 10 -H 'Content-Type: application/json' -d "$payload" "$WEBHOOK_URL" >/dev/null 2>&1 || true
+      ;;
+    *)
+      curl -fsS --max-time 10 -d "$msg" "$WEBHOOK_URL" >/dev/null 2>&1 || true
+      ;;
+  esac
+}
+
+log() {
+  local text="$*"
+  local line
+  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+  line="$(date '+%Y-%m-%d %H:%M:%S %Z') ${text}"
+  echo "$line" >> "$LOG_FILE"
+  if [ "$DRY_RUN" = "--dry-run" ]; then
+    echo "$text"
+    return
+  fi
+  case "$text" in
+    OK:*|DRY-RUN*) return ;;
+  esac
+  notify_alert "$line"
 }
 
 # Rotate log if > 512 KB
@@ -104,13 +150,27 @@ for d in /dev/nvme[0-9]*n[0-9]*; do
   fi
 done
 
-# Load state: STAGE (normal|warn|cooldown|probation), COOLDOWN_TICKS, PROBATION_UNTIL
+# Load state: STAGE (normal|warn|cooldown|probation), COOLDOWN_TICKS, PROBATION_UNTIL.
+# Parse assignments only. Never source the file: it lives in /tmp and this script runs as root.
 STAGE="normal"
 COOLDOWN_TICKS=0
 PROBATION_UNTIL=0
 if [ -f "$STATE_FILE" ]; then
-  # shellcheck disable=SC1090
-  source "$STATE_FILE" 2>/dev/null || true
+  while IFS='=' read -r key value; do
+    case "$key" in
+      STAGE)
+        case "$value" in
+          normal|warn|cooldown|probation) STAGE="$value" ;;
+        esac
+        ;;
+      COOLDOWN_TICKS)
+        [[ "$value" =~ ^[0-9]+$ ]] && COOLDOWN_TICKS=$((10#$value))
+        ;;
+      PROBATION_UNTIL)
+        [[ "$value" =~ ^[0-9]+$ ]] && PROBATION_UNTIL=$((10#$value))
+        ;;
+    esac
+  done < "$STATE_FILE"
 fi
 
 save_state() {
@@ -156,9 +216,10 @@ IS_HEALTHY=0
 [ "${#WARM_REASONS[@]}" -eq 0 ] && IS_HEALTHY=1
 REASON_STR="${HOT_REASONS[*]}"
 
-# End probation when the window has elapsed and the host is not redlining
+# End probation when the window has elapsed and the host is not redlining.
+# A warm reading below redline does not extend the window.
 if [ "$STAGE" = "probation" ] && [ "$NOW" -ge "$PROBATION_UNTIL" ] && [ "$IS_HOT" -eq 0 ]; then
-  log "OK: probation passed without a new redline (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}); returning to normal watch"
+  log "OK: probation passed with healthy temps (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}); returning to normal watch"
   STAGE="normal"
   COOLDOWN_TICKS=0
   PROBATION_UNTIL=0
