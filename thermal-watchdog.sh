@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# thermal-watchdog.sh — 24/7 local thermal protection for Linux / TrueNAS SCALE Docker servers
+# Checks CPU, HDD (SATA & SAS), and NVMe temperatures every 5 minutes via cron.
+# Requires: bash, smartmontools (smartctl); optional: lm-sensors (sensors), docker
+
+set -u
+
+# === Configuration (Celsius) ===
+# Redline thresholds (trigger protection)
+CPU_MAX="${CPU_MAX:-90}"
+HDD_MAX="${HDD_MAX:-55}"
+NVME_MAX="${NVME_MAX:-75}"
+
+# Safe-to-restart hysteresis thresholds (must cool below these to auto-recover)
+CPU_SAFE="${CPU_SAFE:-75}"
+HDD_SAFE="${HDD_SAFE:-48}"
+NVME_SAFE="${NVME_SAFE:-65}"
+
+# Probation window after one-shot auto-recovery (seconds; default 2 hours)
+# If the server redlines again during probation, it powers off immediately instead of cycling.
+PROBATION_SECS="${PROBATION_SECS:-7200}"
+
+# Log & runtime state paths
+LOG_FILE="${LOG_FILE:-/var/log/thermal-watchdog.log}"
+STATE_FILE="/tmp/thermal-watchdog.state"
+STOPPED_LIST="/tmp/thermal-watchdog-stopped"
+LOCK_FILE="/tmp/thermal-watchdog.lock"
+DRY_RUN="${1:-}"
+
+# Prevent overlapping cron runs if docker stop takes a while
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  flock -n 9 || exit 0
+fi
+
+log() {
+  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+  echo "$(date '+%Y-%m-%d %H:%M:%S %Z') $*" >> "$LOG_FILE"
+  if [ "$DRY_RUN" = "--dry-run" ]; then
+    echo "$*"
+  fi
+}
+
+# Rotate log if > 512 KB
+if [ -f "$LOG_FILE" ] && [ "$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 524288 ]; then
+  mv -f "$LOG_FILE" "${LOG_FILE}.old"
+fi
+
+HOT_REASONS=()
+WARM_REASONS=()
+
+# 1. CPU temperature (Intel 'Package id 0:', AMD 'Tctl:'/'Tdie:', fallback to /sys/class/thermal)
+CPU_TEMP=""
+if command -v sensors >/dev/null 2>&1; then
+  CPU_TEMP=$(sensors 2>/dev/null | awk '
+    /Package id 0:/ {gsub(/[+°C]/,"",$4); printf "%d\n", $4; exit}
+    /Tctl:|Tdie:/   {gsub(/[+°C]/,"",$2); printf "%d\n", $2; exit}
+  ')
+fi
+if ! [[ "${CPU_TEMP:-}" =~ ^[0-9]+$ ]]; then
+  MAX_ZONE=0
+  for z in /sys/class/thermal/thermal_zone*/temp; do
+    [ -r "$z" ] || continue
+    v=$(cat "$z" 2>/dev/null || echo 0)
+    if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -gt 1000 ]; then
+      c=$((v / 1000))
+      [ "$c" -gt "$MAX_ZONE" ] && [ "$c" -lt 150 ] && MAX_ZONE="$c"
+    fi
+  done
+  [ "$MAX_ZONE" -gt 0 ] && CPU_TEMP="$MAX_ZONE"
+fi
+if [[ "${CPU_TEMP:-}" =~ ^[0-9]+$ ]]; then
+  [ "$CPU_TEMP" -ge "$CPU_MAX" ] && HOT_REASONS+=("CPU=${CPU_TEMP}C(>=${CPU_MAX}C)")
+  [ "$CPU_TEMP" -gt "$CPU_SAFE" ] && WARM_REASONS+=("CPU=${CPU_TEMP}C")
+fi
+
+# 2. HDD temperatures (SATA & SAS; -n standby avoids waking sleeping drives)
+HDD_SUMMARY=""
+for d in /dev/sd[a-z] /dev/sd[a-z][a-z]; do
+  [ -b "$d" ] || continue
+  t=$(smartctl -n standby -A "$d" 2>/dev/null | awk '
+    /Temperature_Celsius|Airflow_Temperature_Cel/ {print $10; exit}
+    /Current Drive Temperature:/ {print $4; exit}
+  ')
+  if [[ "${t:-}" =~ ^[0-9]+$ ]]; then
+    HDD_SUMMARY+="$(basename "$d")=${t}C "
+    [ "$t" -ge "$HDD_MAX" ] && HOT_REASONS+=("$(basename "$d")=${t}C(>=${HDD_MAX}C)")
+    [ "$t" -gt "$HDD_SAFE" ] && WARM_REASONS+=("$(basename "$d")=${t}C")
+  fi
+done
+
+# 3. NVMe temperatures (matches nvme0n1, nvme1n1, etc., skips partitions p1/p2)
+NVME_SUMMARY=""
+for d in /dev/nvme[0-9]*n[0-9]*; do
+  [[ "$d" == *p[0-9]* ]] && continue
+  [ -b "$d" ] || continue
+  t=$(smartctl -A "$d" 2>/dev/null | awk '/^Temperature:/ {print $2; exit}')
+  if [[ "${t:-}" =~ ^[0-9]+$ ]]; then
+    NVME_SUMMARY+="$(basename "$d")=${t}C "
+    [ "$t" -ge "$NVME_MAX" ] && HOT_REASONS+=("$(basename "$d")=${t}C(>=${NVME_MAX}C)")
+    [ "$t" -gt "$NVME_SAFE" ] && WARM_REASONS+=("$(basename "$d")=${t}C")
+  fi
+done
+
+# Load state: STAGE (normal|warn|cooldown|probation), COOLDOWN_TICKS, PROBATION_UNTIL
+STAGE="normal"
+COOLDOWN_TICKS=0
+PROBATION_UNTIL=0
+if [ -f "$STATE_FILE" ]; then
+  # shellcheck disable=SC1090
+  source "$STATE_FILE" 2>/dev/null || true
+fi
+
+save_state() {
+  cat > "$STATE_FILE" <<STATEEOF
+STAGE=$STAGE
+COOLDOWN_TICKS=$COOLDOWN_TICKS
+PROBATION_UNTIL=$PROBATION_UNTIL
+STATEEOF
+}
+
+stop_running_containers() {
+  command -v docker >/dev/null 2>&1 || return 0
+  mapfile -t RUNNING < <(docker ps --format '{{.Names}}' 2>/dev/null || true)
+  if [ "${#RUNNING[@]}" -gt 0 ]; then
+    printf '%s\n' "${RUNNING[@]}" > "$STOPPED_LIST"
+    docker stop -t 30 "${RUNNING[@]}" >> "$LOG_FILE" 2>&1 || true
+  fi
+}
+
+graceful_poweroff() {
+  local reason="$1"
+  log "CRITICAL: $reason — stopping any running containers and powering off server"
+  if [ "$DRY_RUN" != "--dry-run" ]; then
+    if command -v docker >/dev/null 2>&1; then
+      mapfile -t RUNNING < <(docker ps -q 2>/dev/null || true)
+      if [ "${#RUNNING[@]}" -gt 0 ]; then
+        docker stop -t 30 "${RUNNING[@]}" >> "$LOG_FILE" 2>&1 || true
+      fi
+    fi
+    sync
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl poweroff
+    else
+      /sbin/poweroff
+    fi
+  fi
+}
+
+NOW=$(date +%s)
+IS_HOT=0
+[ "${#HOT_REASONS[@]}" -gt 0 ] && IS_HOT=1
+IS_HEALTHY=0
+[ "${#WARM_REASONS[@]}" -eq 0 ] && IS_HEALTHY=1
+REASON_STR="${HOT_REASONS[*]}"
+
+# Expire probation after 2 hours of healthy operation
+if [ "$STAGE" = "probation" ] && [ "$NOW" -ge "$PROBATION_UNTIL" ] && [ "$IS_HOT" -eq 0 ]; then
+  log "OK: probation passed with healthy temps (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}); returning to normal watch"
+  STAGE="normal"
+  COOLDOWN_TICKS=0
+  PROBATION_UNTIL=0
+  save_state
+fi
+
+case "$STAGE" in
+  normal)
+    if [ "$IS_HOT" -eq 1 ]; then
+      log "WARN (strike 1): redline detected ($REASON_STR) — watching for sustained heat"
+      STAGE="warn"
+      save_state
+    elif [ "$DRY_RUN" = "--dry-run" ]; then
+      log "DRY-RUN OK (stage=normal): CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}"
+    fi
+    ;;
+
+  warn)
+    if [ "$IS_HOT" -eq 1 ]; then
+      log "ACTION (strike 2): sustained redline ($REASON_STR) — stopping running containers for cooldown"
+      if [ "$DRY_RUN" != "--dry-run" ]; then
+        stop_running_containers
+      fi
+      STAGE="cooldown"
+      COOLDOWN_TICKS=0
+      save_state
+    else
+      log "OK: brief spike cleared (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}); back to normal"
+      STAGE="normal"
+      save_state
+    fi
+    ;;
+
+  cooldown)
+    COOLDOWN_TICKS=$((COOLDOWN_TICKS + 1))
+    if [ "$IS_HOT" -eq 1 ]; then
+      graceful_poweroff "still redlining during cooldown ($REASON_STR)"
+    elif [ "$IS_HEALTHY" -eq 1 ]; then
+      log "RECOVERY: temps cooled to healthy (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}) — restarting stopped containers under probation"
+      if [ "$DRY_RUN" != "--dry-run" ] && [ -s "$STOPPED_LIST" ] && command -v docker >/dev/null 2>&1; then
+        while IFS= read -r c; do
+          [ -n "$c" ] && docker start "$c" >> "$LOG_FILE" 2>&1 || true
+        done < "$STOPPED_LIST"
+        rm -f "$STOPPED_LIST"
+      fi
+      STAGE="probation"
+      COOLDOWN_TICKS=0
+      PROBATION_UNTIL=$((NOW + PROBATION_SECS))
+      save_state
+    elif [ "$COOLDOWN_TICKS" -ge 2 ]; then
+      graceful_poweroff "failed to cool down to safe temps after 10m with containers stopped (${WARM_REASONS[*]})"
+    else
+      log "COOLDOWN: below redline but still warm (${WARM_REASONS[*]}) — waiting one more 5m cycle"
+      save_state
+    fi
+    ;;
+
+  probation)
+    if [ "$IS_HOT" -eq 1 ]; then
+      graceful_poweroff "redlined again during post-recovery probation ($REASON_STR)"
+    elif [ "$DRY_RUN" = "--dry-run" ]; then
+      log "DRY-RUN OK (stage=probation): CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}"
+    fi
+    ;;
+esac
