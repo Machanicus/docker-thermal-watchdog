@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# thermal-watchdog.sh — 24/7 local thermal protection for Linux / TrueNAS SCALE Docker servers
-# Checks CPU, HDD (SATA & SAS), and NVMe temperatures every 5 minutes via cron.
+# thermal-watchdog.sh — local thermal protection for Linux / TrueNAS SCALE Docker servers
+# Checks CPU, HDD (SATA & SAS), and NVMe temperatures. Run every 5 minutes from cron.
+# Usage: thermal-watchdog.sh [--dry-run]
+#   --dry-run  read sensors and print the result; do not stop containers or power off
 # Requires: bash, smartmontools (smartctl); optional: lm-sensors (sensors), docker
 
 set -u
@@ -11,7 +13,7 @@ CPU_MAX="${CPU_MAX:-90}"
 HDD_MAX="${HDD_MAX:-55}"
 NVME_MAX="${NVME_MAX:-75}"
 
-# Safe-to-restart hysteresis thresholds (must cool below these to auto-recover)
+# Safe-to-restart hysteresis thresholds (at or below these, containers may restart)
 CPU_SAFE="${CPU_SAFE:-75}"
 HDD_SAFE="${HDD_SAFE:-48}"
 NVME_SAFE="${NVME_SAFE:-65}"
@@ -154,9 +156,9 @@ IS_HEALTHY=0
 [ "${#WARM_REASONS[@]}" -eq 0 ] && IS_HEALTHY=1
 REASON_STR="${HOT_REASONS[*]}"
 
-# Expire probation after 2 hours of healthy operation
+# End probation when the window has elapsed and the host is not redlining
 if [ "$STAGE" = "probation" ] && [ "$NOW" -ge "$PROBATION_UNTIL" ] && [ "$IS_HOT" -eq 0 ]; then
-  log "OK: probation passed with healthy temps (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}); returning to normal watch"
+  log "OK: probation passed without a new redline (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}); returning to normal watch"
   STAGE="normal"
   COOLDOWN_TICKS=0
   PROBATION_UNTIL=0
@@ -198,7 +200,9 @@ case "$STAGE" in
       log "RECOVERY: temps cooled to healthy (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}) — restarting stopped containers under probation"
       if [ "$DRY_RUN" != "--dry-run" ] && [ -s "$STOPPED_LIST" ] && command -v docker >/dev/null 2>&1; then
         while IFS= read -r c; do
-          [ -n "$c" ] && docker start "$c" >> "$LOG_FILE" 2>&1 || true
+          if [ -n "$c" ]; then
+            docker start "$c" >> "$LOG_FILE" 2>&1 || true
+          fi
         done < "$STOPPED_LIST"
         rm -f "$STOPPED_LIST"
       fi
