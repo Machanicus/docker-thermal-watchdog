@@ -41,10 +41,8 @@ sudo apt update && sudo apt install -y smartmontools lm-sensors
 
 ## Install
 
-The GitHub repository is still `docker-thermal-watchdog`:
-
 ```bash
-git clone https://github.com/Machanicus/docker-thermal-watchdog.git homelab-watchdogs
+git clone https://github.com/Machanicus/homelab-watchdogs.git
 cd homelab-watchdogs
 ```
 
