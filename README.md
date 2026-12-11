@@ -42,7 +42,7 @@ sudo apt update && sudo apt install -y smartmontools lm-sensors
 ## Install
 
 ```bash
-git clone https://github.com/Machanicus/homelab-watchdogs.git
+git clone https://github.com/SigC1cada/homelab-watchdogs.git
 cd homelab-watchdogs
 ```
 
