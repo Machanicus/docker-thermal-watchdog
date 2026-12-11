@@ -1,0 +1,12 @@
+# OS and editor
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Local watchdog output, if LOG_FILE is pointed at a checkout
+*.log
+*.log.old
