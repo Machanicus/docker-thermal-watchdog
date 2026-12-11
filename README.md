@@ -64,7 +64,7 @@ Add one cron job per script under **System → Advanced Settings → Cron Jobs �
 | --- | --- |
 | Run As User | `root` |
 | Hide Standard Output | Checked. Healthy runs are silent on stdout. |
-| Hide Standard Error | Unchecked, so a failed run can be mailed. |
+| Hide Standard Error | Unchecked. Alerts go to stderr only when something is wrong. See [Notifications & Alerting](#notifications--alerting). |
 | Enabled | Checked |
 
 `smartctl -n standby` errors are discarded inside the thermal and storage scripts, so a sleeping disk does not send mail on every run.
@@ -212,7 +212,7 @@ Defaults to the containers `gluetun` and `qbittorrent`. If the app container is 
 
 ### storage-watchdog.sh
 
-Once a day is enough. On a problem it appends one warning line to the log and exits 1. That line is not printed on stdout. It warns when any of these are true:
+Once a day is enough. On a problem it appends one warning line to the log, repeats that line on stderr, and exits 1. It does not print the warning on stdout. It warns when any of these are true:
 
 - A ZFS pool is not `ONLINE`, is at or above 80% full, or has non-zero read, write, or checksum errors
 - A SATA or SAS disk fails its SMART health check, or has reallocated, pending, or uncorrectable sectors
@@ -227,6 +227,42 @@ Sleeping SATA and SAS disks are left asleep (`smartctl -n standby`). An exit sta
 | `LOG_FILE` | `/var/log/storage-watchdog.log` | Log path. Copied to `LOG_FILE.old` past 512 KB |
 
 `--dry-run` and `--verbose` print the summary. A scheduled run with nothing to report writes no log line.
+
+## Notifications & Alerting
+
+A healthy run writes nothing to the log and prints nothing on stdout or stderr. TrueNAS SCALE cron (Hide Standard Error unchecked) and Linux cron (`MAILTO`) mail you only when a script reports a real event.
+
+`ALERT_STDERR` defaults to `true`. Warning, action, recovery, cooldown, leak, error, and critical lines are copied to stderr with the same timestamp written to the log. Lines that start with `OK` or `DRY-RUN` are not alerts. `--dry-run` never alerts: it only prints on stdout.
+
+Set `ALERT_STDERR=false` to keep those lines in the log file only.
+
+`WEBHOOK_URL` is unset by default. Leave it unset and a healthy run does not call `curl`. When it is set, an alert (not a dry run) sends one best-effort POST. A webhook failure cannot stop a thermal power-off or a VPN kill switch: the request times out after 10 seconds and is ignored if it fails.
+
+The body is chosen from the URL:
+
+| URL | Body |
+| --- | --- |
+| `discord.com/api/webhooks/` or `discordapp.com/api/webhooks/` | JSON `{"content":"..."}` |
+| `hooks.slack.com/` | JSON `{"text":"..."}` |
+| Anything else, including `ntfy.sh` | Plain text |
+
+The message starts with the hostname and the script name.
+
+TrueNAS Command field, or the environment of a crontab:
+
+```bash
+# ntfy.sh
+WEBHOOK_URL=https://ntfy.sh/my-homelab-alerts /mnt/<pool>/scripts/thermal-watchdog.sh
+
+# Discord
+WEBHOOK_URL='https://discord.com/api/webhooks/123/token' /mnt/<pool>/scripts/vpn-watchdog.sh
+
+# Slack
+WEBHOOK_URL='https://hooks.slack.com/services/T00/B00/xxx' /mnt/<pool>/scripts/storage-watchdog.sh
+
+# Log file only (no stderr mail, no webhook)
+ALERT_STDERR=false /mnt/<pool>/scripts/thermal-watchdog.sh
+```
 
 ## Logs
 

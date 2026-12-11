@@ -27,18 +27,66 @@ STOPPED_LIST="/tmp/thermal-watchdog-stopped"
 LOCK_FILE="/tmp/thermal-watchdog.lock"
 DRY_RUN="${1:-}"
 
+# Alerts. Healthy OK / DRY-RUN lines stay silent. Webhook is optional.
+ALERT_STDERR="${ALERT_STDERR:-true}"
+WEBHOOK_URL="${WEBHOOK_URL:-}"
+
 # Prevent overlapping cron runs if docker stop takes a while
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$LOCK_FILE"
   flock -n 9 || exit 0
 fi
 
-log() {
-  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
-  echo "$(date '+%Y-%m-%d %H:%M:%S %Z') $*" >> "$LOG_FILE"
-  if [ "$DRY_RUN" = "--dry-run" ]; then
-    echo "$*"
+json_escape() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\t'/\\t}
+  printf '%s' "$s"
+}
+
+notify_alert() {
+  local line="$1"
+  local host script msg payload
+  if [ "$ALERT_STDERR" = "true" ]; then
+    echo "$line" >&2
   fi
+  [ -n "$WEBHOOK_URL" ] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  host=$(hostname 2>/dev/null || printf '%s' "unknown")
+  script=$(basename "$0")
+  msg="[${host}] ${script}: ${line}"
+  case "$WEBHOOK_URL" in
+    *discord.com/api/webhooks/*|*discordapp.com/api/webhooks/*)
+      payload=$(printf '{"content":"%s"}' "$(json_escape "$msg")")
+      curl -fsS --max-time 10 -H 'Content-Type: application/json' -d "$payload" "$WEBHOOK_URL" >/dev/null 2>&1 || true
+      ;;
+    *hooks.slack.com/*)
+      payload=$(printf '{"text":"%s"}' "$(json_escape "$msg")")
+      curl -fsS --max-time 10 -H 'Content-Type: application/json' -d "$payload" "$WEBHOOK_URL" >/dev/null 2>&1 || true
+      ;;
+    *)
+      curl -fsS --max-time 10 -d "$msg" "$WEBHOOK_URL" >/dev/null 2>&1 || true
+      ;;
+  esac
+}
+
+log() {
+  local text="$*"
+  local line
+  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+  line="$(date '+%Y-%m-%d %H:%M:%S %Z') ${text}"
+  echo "$line" >> "$LOG_FILE"
+  if [ "$DRY_RUN" = "--dry-run" ]; then
+    echo "$text"
+    return
+  fi
+  case "$text" in
+    OK:*|DRY-RUN*) return ;;
+  esac
+  notify_alert "$line"
 }
 
 # Rotate log if > 512 KB
