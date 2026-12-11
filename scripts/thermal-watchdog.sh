@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# thermal-watchdog.sh — local thermal protection for Linux / TrueNAS SCALE Docker servers
-# Checks CPU, HDD (SATA & SAS), and NVMe temperatures. Run every 5 minutes from cron.
-# Usage: thermal-watchdog.sh [--dry-run]
-#   --dry-run  read sensors and print the result; do not stop containers or power off
+# thermal-watchdog.sh — 24/7 local thermal protection for Linux / TrueNAS SCALE Docker servers
+# Checks CPU, HDD (SATA & SAS), and NVMe temperatures every 5 minutes via cron.
 # Requires: bash, smartmontools (smartctl); optional: lm-sensors (sensors), docker
 
 set -u
@@ -104,13 +102,27 @@ for d in /dev/nvme[0-9]*n[0-9]*; do
   fi
 done
 
-# Load state: STAGE (normal|warn|cooldown|probation), COOLDOWN_TICKS, PROBATION_UNTIL
+# Load state: STAGE (normal|warn|cooldown|probation), COOLDOWN_TICKS, PROBATION_UNTIL.
+# Parse assignments only. Never source the file: it lives in /tmp and this script runs as root.
 STAGE="normal"
 COOLDOWN_TICKS=0
 PROBATION_UNTIL=0
 if [ -f "$STATE_FILE" ]; then
-  # shellcheck disable=SC1090
-  source "$STATE_FILE" 2>/dev/null || true
+  while IFS='=' read -r key value; do
+    case "$key" in
+      STAGE)
+        case "$value" in
+          normal|warn|cooldown|probation) STAGE="$value" ;;
+        esac
+        ;;
+      COOLDOWN_TICKS)
+        [[ "$value" =~ ^[0-9]+$ ]] && COOLDOWN_TICKS=$((10#$value))
+        ;;
+      PROBATION_UNTIL)
+        [[ "$value" =~ ^[0-9]+$ ]] && PROBATION_UNTIL=$((10#$value))
+        ;;
+    esac
+  done < "$STATE_FILE"
 fi
 
 save_state() {
@@ -156,9 +168,10 @@ IS_HEALTHY=0
 [ "${#WARM_REASONS[@]}" -eq 0 ] && IS_HEALTHY=1
 REASON_STR="${HOT_REASONS[*]}"
 
-# End probation when the window has elapsed and the host is not redlining
+# End probation when the window has elapsed and the host is not redlining.
+# A warm reading below redline does not extend the window.
 if [ "$STAGE" = "probation" ] && [ "$NOW" -ge "$PROBATION_UNTIL" ] && [ "$IS_HOT" -eq 0 ]; then
-  log "OK: probation passed without a new redline (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}); returning to normal watch"
+  log "OK: probation passed with healthy temps (CPU=${CPU_TEMP:-n/a}C ${HDD_SUMMARY}${NVME_SUMMARY}); returning to normal watch"
   STAGE="normal"
   COOLDOWN_TICKS=0
   PROBATION_UNTIL=0

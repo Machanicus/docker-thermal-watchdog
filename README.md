@@ -1,40 +1,39 @@
-# Thermal Watchdog for Jellyfin / Docker Home Servers
+# homelab-watchdogs
 
-A small Bash watchdog that monitors **CPU, HDD (SATA and SAS), and NVMe temperatures** every 5 minutes and protects the server if it overheats. A short transcode spike does not trip it, and a two-hour probation window keeps it from restarting in a loop.
+Three small Bash watchdogs for a TrueNAS SCALE or other Linux Docker home server. A healthy run writes nothing to its log.
 
-> **Testing note:** I built this for my own TrueNAS SCALE Jellyfin server, and that is the only setup I have tested. It is written for any Linux host that can run Docker. Run `--dry-run` first and confirm it reads your sensors.
+> **Tested setup.** I built these for my own TrueNAS SCALE Jellyfin/Docker home server, and that is the only machine I have explicitly tested: an Intel i3-14100 with 4 SATA HDDs and 1 NVMe. Run each script with `--dry-run` on your host before you schedule it.
 
-## What it does
+## Scripts
 
-Run it every 5 minutes from cron. State is kept in `/tmp/thermal-watchdog.state`, so a reboot starts over at normal:
-
-1. **Strike 1 (first redline):** Log a warning and wait. A brief Jellyfin transcode or ZFS scrub can clear on its own.
-2. **Strike 2 (still redlining on the next run):** Save the names of containers that are running, stop them with `docker stop -t 30`, and enter cooldown. Containers that were already stopped are left alone.
-3. **Cooldown (the next runs, about 5–10 minutes on the default schedule):**
-   - Temperatures back in the healthy range: start only the containers this script stopped, then enter a **2-hour probation**.
-   - Still at redline, or still warmer than the safe thresholds after two cooldown checks: run `sync` and power off.
-4. **Probation:** Another redline in this window skips the strikes and powers off immediately. If the window ends without a new redline, the watchdog returns to normal.
-
-### Default thresholds
-
-| Sensor | Redline (trigger) | Healthy (safe to restart) |
+| Script | Schedule | What it watches |
 | --- | --- | --- |
-| CPU (`Package id 0`, `Tctl` / `Tdie`, or the hottest thermal zone under 150°C) | `>= 90°C` | `<= 75°C` |
-| HDDs (`/dev/sd*`, SATA and SAS; sleeping drives are not woken) | `>= 55°C` | `<= 48°C` |
-| NVMe (`/dev/nvme*n*`; partitions are skipped) | `>= 75°C` | `<= 65°C` |
+| `scripts/thermal-watchdog.sh` | Every 5 minutes | CPU, HDD, and NVMe temperature. Stops containers, then powers the host off if the heat stays. |
+| `scripts/vpn-watchdog.sh` | Every 5 minutes | Gluetun kill-switch. Stops the app on a confirmed WAN leak, and restarts a stuck stack only within a heal budget. |
+| `scripts/storage-watchdog.sh` | Once a day | ZFS pool health, capacity, and I/O errors, plus SMART media errors on SATA, SAS, and NVMe. |
 
-A sensor is healthy at the safe value. It counts as warm only when it is strictly above that value. See [Configuration](#configuration) to change the numbers.
+## Measured Overhead
+
+Timed on that TrueNAS SCALE server (Intel i3-14100, 4 SATA HDDs + 1 NVMe). Healthy runs append **0 bytes** to the log.
+
+| Script | Schedule | Wall clock | CPU time |
+| --- | --- | --- | --- |
+| `thermal-watchdog.sh` | Every 5 minutes | ~0.36s | ~0.19s |
+| `vpn-watchdog.sh` | Every 5 minutes | ~0.76s | ~0.31s |
+| `storage-watchdog.sh` | Daily | ~0.82s | ~0.30s |
 
 ## Requirements
 
-Run the script as **root**. It needs root to read SMART data, stop containers, and power off.
+Run all three as **root**. They need root for SMART data, Docker, and power-off.
 
-- Bash 4 or newer (`mapfile`)
-- `smartctl` from [smartmontools](https://www.smartmontools.org/), for drive temperatures
-- `sensors` from [lm-sensors](https://github.com/lm-sensors/lm-sensors) (optional; CPU temperature falls back to `/sys/class/thermal`)
-- Docker (optional; without it the script still watches temperatures and can power off)
+- Bash 4 or newer
+- `smartctl` from [smartmontools](https://www.smartmontools.org/) for the thermal and storage scripts
+- `zpool` for pool checks (already on TrueNAS; the storage script skips ZFS when it is absent)
+- `sensors` from [lm-sensors](https://github.com/lm-sensors/lm-sensors), optional. Without it, the thermal script reads `/sys/class/thermal`
+- Docker, required for the VPN script and optional for the thermal script
+- `curl` or `wget` on the host and inside the VPN and app containers
 
-TrueNAS SCALE already includes `smartctl`. It does not ship `lm-sensors`, and `apt` is disabled there, so leave the CPU fallback in place. On Debian, Ubuntu, or Proxmox:
+TrueNAS SCALE already includes `smartctl` and `zpool`. It does not ship `lm-sensors`, and `apt` is disabled there, so leave the CPU thermal-zone fallback in place. On Debian, Ubuntu, or Proxmox:
 
 ```bash
 sudo apt update && sudo apt install -y smartmontools lm-sensors
@@ -42,24 +41,37 @@ sudo apt update && sudo apt install -y smartmontools lm-sensors
 
 ## Install
 
+The GitHub repository is still `docker-thermal-watchdog`:
+
 ```bash
-git clone https://github.com/Machanicus/docker-thermal-watchdog.git
-cd docker-thermal-watchdog
+git clone https://github.com/Machanicus/docker-thermal-watchdog.git homelab-watchdogs
+cd homelab-watchdogs
 ```
 
 ### TrueNAS SCALE
 
-Keep the script on pool storage so an OS upgrade does not remove it. Replace `<pool>` with your pool name, such as `tank` or `media`:
+Keep the scripts on pool storage so an OS upgrade does not remove them. Replace `<pool>` with your pool name (`tank`, `media`, and so on):
 
 ```bash
 sudo mkdir -p /mnt/<pool>/scripts
-sudo cp thermal-watchdog.sh /mnt/<pool>/scripts/thermal-watchdog.sh
-sudo chmod 755 /mnt/<pool>/scripts/thermal-watchdog.sh
+sudo cp scripts/thermal-watchdog.sh scripts/vpn-watchdog.sh scripts/storage-watchdog.sh /mnt/<pool>/scripts/
+sudo chmod 755 /mnt/<pool>/scripts/thermal-watchdog.sh /mnt/<pool>/scripts/vpn-watchdog.sh /mnt/<pool>/scripts/storage-watchdog.sh
 ```
 
-To keep the log across reboots, set `LOG_FILE` to something on the pool, for example `/mnt/<pool>/scripts/thermal-watchdog.log`.
+Logs default to `/var/log`. To keep them across reboots, set `LOG_FILE` to a path on the pool (see each script below).
 
-Dry run (reads sensors, changes nothing):
+Add one cron job per script under **System → Advanced Settings → Cron Jobs → Add**. The screen is documented in [Managing Cron Jobs](https://www.truenas.com/docs/scale/25.10/scaletutorials/systemsettings/advanced/managecronjobsscale/) (TrueNAS 25.10, the current stable docs). On newer releases, open the same **System → Advanced Settings** page. For every job:
+
+| Field | Value |
+| --- | --- |
+| Run As User | `root` |
+| Hide Standard Output | Checked. Healthy runs are silent on stdout. |
+| Hide Standard Error | Unchecked, so a failed run can be mailed. |
+| Enabled | Checked |
+
+`smartctl -n standby` errors are discarded inside the thermal and storage scripts, so a sleeping disk does not send mail on every run.
+
+#### thermal-watchdog.sh
 
 ```bash
 sudo /mnt/<pool>/scripts/thermal-watchdog.sh --dry-run
@@ -71,66 +83,162 @@ A healthy read looks like this:
 DRY-RUN OK (stage=normal): CPU=39C sda=35C sdb=39C nvme0n1=42C
 ```
 
-Then add a cron job under **System → Advanced Settings → Cron Jobs → Add**. The same screen is documented in [Managing Cron Jobs](https://www.truenas.com/docs/scale/25.10/scaletutorials/systemsettings/advanced/managecronjobsscale/) (TrueNAS 25.10, the current stable docs; open **System → Advanced Settings** on newer releases too).
-
 | Field | Value |
 | --- | --- |
-| Description | `Thermal Redline Watchdog` |
+| Description | `Thermal watchdog` |
 | Command | `/mnt/<pool>/scripts/thermal-watchdog.sh` |
-| Run As User | `root` |
-| Schedule | Custom `*/5 * * * *` (every 5 minutes) |
-| Hide Standard Output | Checked. Normal runs log to `LOG_FILE` and stay quiet on stdout. |
-| Hide Standard Error | Unchecked, so a failed run can be mailed. |
-| Enabled | Checked |
+| Schedule | Custom `*/5 * * * *` |
 
-`smartctl` errors are discarded inside the script, so an idle drive in standby does not send mail every 5 minutes.
-
-### Other Linux hosts
-
-```bash
-sudo install -m 755 thermal-watchdog.sh /usr/local/sbin/thermal-watchdog.sh
-sudo /usr/local/sbin/thermal-watchdog.sh --dry-run
-sudo crontab -e
-```
-
-```cron
-*/5 * * * * /usr/local/sbin/thermal-watchdog.sh
-```
-
-Jellyfin installed as a systemd service is not a container, so the Docker stop/start path does not touch it. Add `systemctl stop jellyfin` next to the `docker stop` calls in `stop_running_containers` and `graceful_poweroff`, and `systemctl start jellyfin` next to the `docker start` loop in the cooldown recovery branch.
-
-## Configuration
-
-Defaults are at the top of `thermal-watchdog.sh`. Each name is also an environment variable:
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `CPU_MAX` | `90` | CPU redline (°C) |
-| `HDD_MAX` | `55` | HDD redline (°C) |
-| `NVME_MAX` | `75` | NVMe redline (°C) |
-| `CPU_SAFE` | `75` | CPU at or below this is healthy |
-| `HDD_SAFE` | `48` | HDD at or below this is healthy |
-| `NVME_SAFE` | `65` | NVMe at or below this is healthy |
-| `PROBATION_SECS` | `7200` | Probation length after a recovery (2 hours) |
-| `LOG_FILE` | `/var/log/thermal-watchdog.log` | Log path. Copied to `LOG_FILE.old` once it passes 512 KB. |
-
-Crontab example:
-
-```cron
-CPU_MAX=85
-HDD_MAX=50
-*/5 * * * * /usr/local/sbin/thermal-watchdog.sh
-```
-
-On TrueNAS the Command field is a single line, so put the variables in front of the script:
+This script can power the server off. Threshold overrides go in the Command field:
 
 ```bash
 CPU_MAX=85 HDD_MAX=50 /mnt/<pool>/scripts/thermal-watchdog.sh
 ```
 
+#### vpn-watchdog.sh
+
+```bash
+sudo /mnt/<pool>/scripts/vpn-watchdog.sh --dry-run
+```
+
+A healthy read names the VPN IP, the app IP, and the host WAN IP, and says `no leak`.
+
+| Field | Value |
+| --- | --- |
+| Description | `VPN watchdog` |
+| Command | `/mnt/<pool>/scripts/vpn-watchdog.sh` |
+| Schedule | Custom `*/5 * * * *` |
+
+The defaults are the containers `gluetun` and `qbittorrent`. Set both when your names differ:
+
+```bash
+VPN_CONTAINER=gluetun APP_CONTAINER=qbittorrent /mnt/<pool>/scripts/vpn-watchdog.sh
+```
+
+#### storage-watchdog.sh
+
+```bash
+sudo /mnt/<pool>/scripts/storage-watchdog.sh --dry-run
+```
+
+`--dry-run` and `--verbose` print the summary. A normal daily run stays quiet unless something is wrong.
+
+| Field | Value |
+| --- | --- |
+| Description | `Storage watchdog` |
+| Command | `/mnt/<pool>/scripts/storage-watchdog.sh` |
+| Schedule | Custom `15 4 * * *` (04:15 every day; pick any quiet hour) |
+
+```bash
+POOL_CAP_WARN=80 NVME_WEAR_WARN=85 /mnt/<pool>/scripts/storage-watchdog.sh
+```
+
+### Other Linux hosts
+
+```bash
+sudo install -m 755 scripts/thermal-watchdog.sh /usr/local/sbin/thermal-watchdog.sh
+sudo install -m 755 scripts/vpn-watchdog.sh /usr/local/sbin/vpn-watchdog.sh
+sudo install -m 755 scripts/storage-watchdog.sh /usr/local/sbin/storage-watchdog.sh
+
+sudo /usr/local/sbin/thermal-watchdog.sh --dry-run
+sudo /usr/local/sbin/vpn-watchdog.sh --dry-run
+sudo /usr/local/sbin/storage-watchdog.sh --dry-run
+sudo crontab -e
+```
+
+```cron
+*/5 * * * * /usr/local/sbin/thermal-watchdog.sh
+*/5 * * * * /usr/local/sbin/vpn-watchdog.sh
+15 4 * * * /usr/local/sbin/storage-watchdog.sh
+```
+
+Environment variables can sit above the jobs:
+
+```cron
+CPU_MAX=85
+VPN_CONTAINER=gluetun
+APP_CONTAINER=qbittorrent
+*/5 * * * * /usr/local/sbin/thermal-watchdog.sh
+*/5 * * * * /usr/local/sbin/vpn-watchdog.sh
+15 4 * * * /usr/local/sbin/storage-watchdog.sh
+```
+
+Jellyfin installed as a systemd service is not a container. The thermal script will not stop it. Add `systemctl stop jellyfin` next to the `docker stop` calls in `stop_running_containers` and `graceful_poweroff`, and `systemctl start jellyfin` next to the `docker start` loop in the cooldown recovery branch.
+
+## What each script does
+
+### thermal-watchdog.sh
+
+State is kept in `/tmp/thermal-watchdog.state`. A reboot starts over at normal. Cron every 5 minutes:
+
+1. **Strike 1.** Log a warning and wait. A short transcode or scrub can clear on its own.
+2. **Strike 2.** Save the names of containers that are running, stop them with `docker stop -t 30`, and enter cooldown. Containers that were already stopped are left alone.
+3. **Cooldown.** Healthy again: start only the containers this script stopped, then enter a 2-hour probation. Still at redline, or still above the safe thresholds after two cooldown checks: `sync`, then power off.
+4. **Probation.** Another redline in this window powers off immediately. If the window ends without a new redline, the watchdog returns to normal.
+
+| Sensor | Redline | Healthy |
+| --- | --- | --- |
+| CPU (`Package id 0`, `Tctl` / `Tdie`, or the hottest thermal zone under 150°C) | `>= 90°C` | `<= 75°C` |
+| HDDs (`/dev/sd*`, SATA and SAS; sleeping drives are not woken) | `>= 55°C` | `<= 48°C` |
+| NVMe (`/dev/nvme*n*`; partitions are skipped) | `>= 75°C` | `<= 65°C` |
+
+A sensor is healthy at the safe value. It counts as warm only above that value.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CPU_MAX` / `CPU_SAFE` | `90` / `75` | CPU redline and healthy temperature (°C) |
+| `HDD_MAX` / `HDD_SAFE` | `55` / `48` | HDD redline and healthy temperature (°C) |
+| `NVME_MAX` / `NVME_SAFE` | `75` / `65` | NVMe redline and healthy temperature (°C) |
+| `PROBATION_SECS` | `7200` | Probation length after a recovery |
+| `LOG_FILE` | `/var/log/thermal-watchdog.log` | Log path. Copied to `LOG_FILE.old` past 512 KB |
+
 `--dry-run` prints the line it would have logged. It does not stop containers or power off.
 
-The log stays quiet while temperatures are fine. Lines are written when the stage changes, and on every dry run.
+### vpn-watchdog.sh
+
+Defaults to the containers `gluetun` and `qbittorrent`. If the app container is not running, the script leaves it stopped. That includes the run after a leak: the app is not started again for you.
+
+1. **Confirmed leak.** The app's IPv4 address matches the host WAN address. The script stops the app immediately (`docker stop -t 15`). It does not wait for a second sample.
+2. **Other trouble** (VPN down or unhealthy, app attached to a stale container network, missing egress address, or app IP different from the VPN IP). Strike 1 waits one cycle. Strike 2 heals: `docker compose restart` of the VPN service, then `up -d --force-recreate` of the app. Without a compose project, it restarts the two containers, with 10 seconds between them.
+3. **Heal budget.** At most 3 heals in 6 hours. The next failure stops the app instead of restarting it again.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `VPN_CONTAINER` | `gluetun` | VPN container name |
+| `APP_CONTAINER` | `qbittorrent` | App that must egress through the VPN |
+| `MAX_HEALS_PER_WINDOW` | `3` | Restarts allowed before the app is stopped |
+| `HEAL_WINDOW_SECS` | `21600` | Length of that window (6 hours) |
+| `LOG_FILE` | `/var/log/vpn-watchdog.log` | Log path. Copied to `LOG_FILE.old` past 512 KB |
+
+`--dry-run` prints the check and does not stop or restart anything.
+
+### storage-watchdog.sh
+
+Once a day is enough. On a problem it appends one warning line to the log and exits 1. That line is not printed on stdout. It warns when any of these are true:
+
+- A ZFS pool is not `ONLINE`, is at or above 80% full, or has non-zero read, write, or checksum errors
+- A SATA or SAS disk fails its SMART health check, or has reallocated, pending, or uncorrectable sectors
+- An NVMe drive fails SMART, has a non-zero critical warning, has media errors, or its percentage used is at or above 85%
+
+Sleeping SATA and SAS disks are left asleep (`smartctl -n standby`). An exit status of 2 is recorded as standby and is not a warning. NVMe partitions (`nvme0n1p1` and so on) are skipped.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `POOL_CAP_WARN` | `80` | Warn when a pool is at or above this percent full |
+| `NVME_WEAR_WARN` | `85` | Warn when NVMe percentage used is at or above this |
+| `LOG_FILE` | `/var/log/storage-watchdog.log` | Log path. Copied to `LOG_FILE.old` past 512 KB |
+
+`--dry-run` and `--verbose` print the summary. A scheduled run with nothing to report writes no log line.
+
+## Logs
+
+| File | Script |
+| --- | --- |
+| `/var/log/thermal-watchdog.log` | `thermal-watchdog.sh` |
+| `/var/log/vpn-watchdog.log` | `vpn-watchdog.sh` |
+| `/var/log/storage-watchdog.log` | `storage-watchdog.sh` |
+
+Runtime state for the thermal and VPN scripts is under `/tmp` and is cleared on reboot. Each script also takes a non-blocking lock in `/tmp` so a slow run does not overlap the next cron tick.
 
 ## License
 
